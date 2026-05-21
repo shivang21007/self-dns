@@ -1,6 +1,6 @@
 {
   "ttl": 300,
-  "upstream": "8.8.8.8:53",
+  "upstream": "172.0.0.1:53",
   "records": [
     {
       "name": "example.local",
@@ -31,7 +31,7 @@
     {
       "name": "chetananeja.com",
       "type": "A",
-      "value": "143.110.253.21,172.0.0.1"
+      "value": "143.110.253.21,172.0.14.1"
     },
     {
       "name": "example.local",

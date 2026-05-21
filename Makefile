@@ -2,6 +2,9 @@ BINARY := self-dns
 DATA := records.json
 PORT := 10535
 LISTEN := 0.0.0.0:$(PORT)
+CACHE := true
+CACHE_TTL := 300
+LDFLAGS := -X main.defaultDataPath=$(DATA) -X main.defaultCacheEnabled=$(CACHE) -X main.defaultCacheTTLSeconds=$(CACHE_TTL)
 export GOCACHE := $(CURDIR)/.cache/go-build
 
 .PHONY: help run test build fmt clean query-a query-cname query-txt
@@ -18,13 +21,13 @@ help:
 	@echo "  make query-txt  Query example.local TXT"
 
 run:
-	go run . -f $(DATA) -listen $(LISTEN)
+	go run -ldflags "$(LDFLAGS)" . -f $(DATA) -listen $(LISTEN) -cache=$(CACHE)
 
 test:
 	go test ./...
 
 build:
-	go build -ldflags "-X main.defaultDataPath=$(DATA)" -o $(BINARY) .
+	go build -ldflags "$(LDFLAGS)" -o $(BINARY) .
 
 fmt:
 	gofmt -w *.go

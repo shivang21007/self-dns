@@ -12,7 +12,9 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -39,6 +41,8 @@ const (
 )
 
 var defaultDataPath = "records.json"
+var defaultCacheEnabled = "true"
+var defaultCacheTTLSeconds = "300"
 
 type configFile struct {
 	TTL      uint32       `json:"ttl"`
@@ -64,6 +68,9 @@ type zone struct {
 	defaultTTL uint32
 	records    map[string][]record
 	upstream   string
+	cache      *dnsCache
+	cacheTTL   time.Duration
+	useCache   bool
 }
 
 type question struct {
@@ -95,6 +102,21 @@ type handleInfo struct {
 	Reason       string
 	RCode        uint16
 	Answers      int
+	AnswerText   string
+	CacheEvent   string
+}
+
+type cacheEntry struct {
+	packet     []byte
+	expiresAt  time.Time
+	rcode      uint16
+	answers    int
+	answerText string
+}
+
+type dnsCache struct {
+	mu    sync.Mutex
+	items map[string]cacheEntry
 }
 
 func main() {
@@ -102,6 +124,7 @@ func main() {
 	dataPathAlias := flag.String("data", "", "path to JSON records file, same as -f")
 	listenAddr := flag.String("listen", defaultListenAddr, "UDP address to listen on, for example 0.0.0.0:53")
 	upstreamOverride := flag.String("upstream", "", "optional upstream DNS server for misses, for example 8.8.8.8:53")
+	cacheEnabled := flag.Bool("cache", boolFromString(defaultCacheEnabled, true), "cache upstream DNS responses in memory")
 	flag.Parse()
 
 	if *dataPathAlias != "" {
@@ -115,8 +138,15 @@ func main() {
 	if *upstreamOverride != "" {
 		z.upstream = *upstreamOverride
 	}
+	z.useCache = *cacheEnabled
+	z.cacheTTL = cacheTTLFromDefault()
+	if z.useCache {
+		z.cache = newDNSCache()
+		go z.cache.evictLoop(z.cacheTTL)
+	}
 
 	log.Printf("using data file %s", *dataPath)
+	log.Printf("cache enabled=%t ttl=%s", z.useCache, z.cacheTTL)
 	if err := serveUDP(*listenAddr, z); err != nil {
 		log.Fatal(err)
 	}
@@ -155,14 +185,34 @@ func loadZone(path string) (*zone, error) {
 		if ttl == 0 {
 			ttl = z.defaultTTL
 		}
-		r := record{Name: name, Type: rt, Value: jr.Value, TTL: ttl}
-		if err := validateRecord(r); err != nil {
-			return nil, fmt.Errorf("record %d: %w", i, err)
+		for _, value := range recordValues(rt, jr.Value) {
+			r := record{Name: name, Type: rt, Value: value, TTL: ttl}
+			if err := validateRecord(r); err != nil {
+				return nil, fmt.Errorf("record %d: %w", i, err)
+			}
+			z.records[name] = append(z.records[name], r)
 		}
-		z.records[name] = append(z.records[name], r)
 	}
 
 	return z, nil
+}
+
+func recordValues(rt uint16, value string) []string {
+	if rt != typeA && rt != typeAAAA {
+		return []string{strings.TrimSpace(value)}
+	}
+	parts := strings.Split(value, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			values = append(values, part)
+		}
+	}
+	if len(values) == 0 {
+		return []string{""}
+	}
+	return values
 }
 
 func serveUDP(addr string, z *zone) error {
@@ -201,7 +251,10 @@ func serveUDP(addr string, z *zone) error {
 				log.Printf("response client=%s q=%s type=%s resolver=%s rcode=%s answers=%d write_error=%v", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Resolver, rcodeToString(info.RCode), info.Answers, err)
 				return
 			}
-			log.Printf("response client=%s q=%s type=%s class=%d resolver=%s rcode=%s answers=%d bytes=%d reason=%q", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Class, info.Resolver, rcodeToString(info.RCode), info.Answers, len(response), info.Reason)
+			log.Printf("response client=%s q=%s type=%s class=%d resolver=%s rcode=%s anscount=%d ans=%q bytes=%d reason=%q", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Class, info.Resolver, rcodeToString(info.RCode), info.Answers, info.AnswerText, len(response), info.Reason)
+			if info.CacheEvent != "" {
+				log.Printf("cache q=%s type=%s %s", info.Question, recordTypeToString(info.QuestionType), info.CacheEvent)
+			}
 		}()
 	}
 }
@@ -276,10 +329,26 @@ func handlePacketWithInfo(packet []byte, z *zone) ([]byte, handleInfo, error) {
 		info.Reason = "matched zone record"
 		info.RCode = rcodeSuccess
 		info.Answers = len(answers)
+		info.AnswerText = strings.Join(resourceRecordValues(answers), ",")
 		response, err := buildResponse(req, answers, rcodeSuccess)
 		return response, info, err
 	}
 	if !foundName && z.upstream != "" {
+		cacheKey := cacheKeyForQuestion(q)
+		if z.useCache && z.cache != nil {
+			if cached, ok, expired := z.cache.get(cacheKey, req.ID); ok {
+				info.Resolver = "cache"
+				info.Reason = "served from upstream cache"
+				info.RCode = cached.rcode
+				info.Answers = cached.answers
+				info.AnswerText = cached.answerText
+				info.CacheEvent = fmt.Sprintf("hit expires=%s", cached.expiresAt.Format(time.RFC3339))
+				return cached.packet, info, nil
+			} else if expired {
+				info.CacheEvent = "expired; evicted before upstream lookup"
+			}
+		}
+
 		response, err := forwardToUpstream(packet, z.upstream)
 		info.Resolver = "upstream"
 		info.Reason = "name not found locally; forwarded to upstream"
@@ -290,6 +359,15 @@ func handlePacketWithInfo(packet []byte, z *zone) ([]byte, handleInfo, error) {
 			return response, info, buildErr
 		}
 		info.RCode, info.Answers = responseRCodeAndAnswers(response)
+		info.AnswerText = strings.Join(responseAnswerValues(response), ",")
+		if z.useCache && z.cache != nil && info.RCode == rcodeSuccess && info.Answers > 0 {
+			expiresAt := time.Now().Add(z.cacheTTL)
+			z.cache.set(cacheKey, response, expiresAt, info.RCode, info.Answers, info.AnswerText)
+			if info.CacheEvent != "" {
+				info.CacheEvent += "; "
+			}
+			info.CacheEvent += fmt.Sprintf("store ttl=%s expires=%s ans=%q", z.cacheTTL, expiresAt.Format(time.RFC3339), info.AnswerText)
+		}
 		return response, info, nil
 	}
 	if !foundName {
@@ -636,6 +714,200 @@ func responseRCodeAndAnswers(packet []byte) (uint16, int) {
 	flags := binary.BigEndian.Uint16(packet[2:4])
 	answers := int(binary.BigEndian.Uint16(packet[6:8]))
 	return flags & 0x000f, answers
+}
+
+func responseAnswerValues(packet []byte) []string {
+	if len(packet) < 12 {
+		return nil
+	}
+
+	qdCount := int(binary.BigEndian.Uint16(packet[4:6]))
+	anCount := int(binary.BigEndian.Uint16(packet[6:8]))
+	offset := 12
+	for i := 0; i < qdCount; i++ {
+		_, next, err := parseName(packet, offset)
+		if err != nil || next+4 > len(packet) {
+			return nil
+		}
+		offset = next + 4
+	}
+
+	var values []string
+	for i := 0; i < anCount; i++ {
+		_, next, err := parseName(packet, offset)
+		if err != nil || next+10 > len(packet) {
+			return values
+		}
+		rt := binary.BigEndian.Uint16(packet[next : next+2])
+		rdLen := int(binary.BigEndian.Uint16(packet[next+8 : next+10]))
+		rdataOffset := next + 10
+		if rdataOffset+rdLen > len(packet) {
+			return values
+		}
+
+		if value := answerDataToString(packet, rt, rdataOffset, rdLen); value != "" {
+			values = append(values, value)
+		}
+		offset = rdataOffset + rdLen
+	}
+	return values
+}
+
+func answerDataToString(packet []byte, rt uint16, offset, length int) string {
+	data := packet[offset : offset+length]
+	switch rt {
+	case typeA:
+		if len(data) == net.IPv4len {
+			return net.IP(data).String()
+		}
+	case typeAAAA:
+		if len(data) == net.IPv6len {
+			return net.IP(data).String()
+		}
+	case typeCNAME, typeNS:
+		name, _, err := parseName(packet, offset)
+		if err == nil {
+			return recordTypeToString(rt) + "=" + name
+		}
+	case typeMX:
+		if len(data) >= 3 {
+			preference := binary.BigEndian.Uint16(data[:2])
+			name, _, err := parseName(packet, offset+2)
+			if err == nil {
+				return fmt.Sprintf("MX=%d %s", preference, name)
+			}
+		}
+	case typeTXT:
+		return "TXT=" + parseTXTData(data)
+	}
+	return ""
+}
+
+func parseTXTData(data []byte) string {
+	var parts []string
+	for offset := 0; offset < len(data); {
+		length := int(data[offset])
+		offset++
+		if offset+length > len(data) {
+			return strings.Join(parts, "")
+		}
+		parts = append(parts, string(data[offset:offset+length]))
+		offset += length
+	}
+	return strings.Join(parts, "")
+}
+
+func resourceRecordValues(records []resourceRecord) []string {
+	values := make([]string, 0, len(records))
+	for _, rr := range records {
+		switch rr.Type {
+		case typeA:
+			if len(rr.Data) == net.IPv4len {
+				values = append(values, net.IP(rr.Data).String())
+			}
+		case typeAAAA:
+			if len(rr.Data) == net.IPv6len {
+				values = append(values, net.IP(rr.Data).String())
+			}
+		case typeCNAME, typeNS:
+			name, _, err := parseName(append(rr.Data, 0), 0)
+			if err == nil {
+				values = append(values, recordTypeToString(rr.Type)+"="+name)
+			}
+		case typeMX:
+			if len(rr.Data) >= 3 {
+				preference := binary.BigEndian.Uint16(rr.Data[:2])
+				name, _, err := parseName(append(rr.Data[2:], 0), 0)
+				if err == nil {
+					values = append(values, fmt.Sprintf("MX=%d %s", preference, name))
+				}
+			}
+		case typeTXT:
+			values = append(values, "TXT="+parseTXTData(rr.Data))
+		}
+	}
+	return values
+}
+
+func cacheKeyForQuestion(q question) string {
+	return fmt.Sprintf("%s|%d|%d", strings.ToLower(q.Name), q.Type, q.Class)
+}
+
+func newDNSCache() *dnsCache {
+	return &dnsCache{items: make(map[string]cacheEntry)}
+}
+
+func (c *dnsCache) get(key string, requestID uint16) (cacheEntry, bool, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry, ok := c.items[key]
+	if !ok {
+		return cacheEntry{}, false, false
+	}
+	if time.Now().After(entry.expiresAt) {
+		delete(c.items, key)
+		return cacheEntry{}, false, true
+	}
+
+	entry.packet = append([]byte(nil), entry.packet...)
+	if len(entry.packet) >= 2 {
+		binary.BigEndian.PutUint16(entry.packet[0:2], requestID)
+	}
+	return entry, true, false
+}
+
+func (c *dnsCache) set(key string, packet []byte, expiresAt time.Time, rcode uint16, answers int, answerText string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.items[key] = cacheEntry{
+		packet:     append([]byte(nil), packet...),
+		expiresAt:  expiresAt,
+		rcode:      rcode,
+		answers:    answers,
+		answerText: answerText,
+	}
+}
+
+func (c *dnsCache) evictLoop(ttl time.Duration) {
+	interval := ttl / 2
+	if interval < time.Second {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for now := range ticker.C {
+		c.evictExpired(now)
+	}
+}
+
+func (c *dnsCache) evictExpired(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for key, entry := range c.items {
+		if now.After(entry.expiresAt) {
+			delete(c.items, key)
+		}
+	}
+}
+
+func boolFromString(value string, fallback bool) bool {
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func cacheTTLFromDefault() time.Duration {
+	seconds, err := strconv.Atoi(defaultCacheTTLSeconds)
+	if err != nil || seconds <= 0 {
+		seconds = 300
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func normalizeDomain(value string) (string, error) {

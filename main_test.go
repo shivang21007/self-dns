@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadZoneAndLookupARecord(t *testing.T) {
@@ -73,8 +76,69 @@ func TestSampleRecordsFileLoads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lookup() error = %v", err)
 	}
-	if !found || len(answers) != 1 {
-		t.Fatalf("lookup() found = %v, answers = %d; want one answer", found, len(answers))
+	if !found || len(answers) == 0 {
+		t.Fatalf("lookup() found = %v, answers = %d; want at least one answer", found, len(answers))
+	}
+}
+
+func TestLoadZoneSupportsMultipleAValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.json")
+	data := `{
+		"records": [
+			{"name": "multi.example", "type": "A", "value": "143.110.253.21,172.0.0.1"}
+		]
+	}`
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	z, err := loadZone(path)
+	if err != nil {
+		t.Fatalf("loadZone() error = %v", err)
+	}
+	answers, found, err := z.lookup(question{Name: "multi.example.", Type: typeA, Class: classIN})
+	if err != nil {
+		t.Fatalf("lookup() error = %v", err)
+	}
+	if !found || len(answers) != 2 {
+		t.Fatalf("lookup() found = %v, answers = %d; want two answers", found, len(answers))
+	}
+	if got := strings.Join(resourceRecordValues(answers), ","); got != "143.110.253.21,172.0.0.1" {
+		t.Fatalf("answer values = %q", got)
+	}
+}
+
+func TestResponseAnswerValuesMultipleA(t *testing.T) {
+	req := dnsMessage{
+		ID:        0x1234,
+		Questions: []question{{Name: "multi.example.", Type: typeA, Class: classIN}},
+	}
+	response, err := buildResponse(req, []resourceRecord{
+		{Name: "multi.example.", Type: typeA, Class: classIN, TTL: 60, Data: net.ParseIP("143.110.253.21").To4()},
+		{Name: "multi.example.", Type: typeA, Class: classIN, TTL: 60, Data: net.ParseIP("172.0.0.1").To4()},
+	}, rcodeSuccess)
+	if err != nil {
+		t.Fatalf("buildResponse() error = %v", err)
+	}
+	if got := strings.Join(responseAnswerValues(response), ","); got != "143.110.253.21,172.0.0.1" {
+		t.Fatalf("responseAnswerValues() = %q", got)
+	}
+}
+
+func TestDNSCacheRewritesResponseID(t *testing.T) {
+	c := newDNSCache()
+	packet := []byte{0x12, 0x34, 0x80, 0x00, 0, 0, 0, 0, 0, 0, 0, 0}
+	c.set("key", packet, time.Now().Add(time.Minute), rcodeSuccess, 1, "127.0.0.1")
+
+	entry, ok, expired := c.get("key", 0xabcd)
+	if !ok || expired {
+		t.Fatalf("cache get ok=%v expired=%v, want hit", ok, expired)
+	}
+	if got := binary.BigEndian.Uint16(entry.packet[0:2]); got != 0xabcd {
+		t.Fatalf("cached response id = %#x, want %#x", got, 0xabcd)
+	}
+	if got := binary.BigEndian.Uint16(packet[0:2]); got != 0x1234 {
+		t.Fatalf("original packet id mutated to %#x", got)
 	}
 }
 
