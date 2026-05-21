@@ -1,3 +1,6 @@
 self-dns
 .cache/
 plans.md
+*.logs
+*.log
+records.json

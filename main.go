@@ -36,13 +36,16 @@ const (
 	rcodeNotImplemented uint16 = 4
 
 	maxPacketSize = 512
-
-	defaultListenAddr = "0.0.0.0:10535"
 )
 
 var defaultDataPath = "records.json"
+var defaultListenPort = "10535"
 var defaultCacheEnabled = "true"
 var defaultCacheTTLSeconds = "300"
+
+func defaultListenAddress() string {
+	return "0.0.0.0:" + defaultListenPort
+}
 
 type configFile struct {
 	TTL      uint32       `json:"ttl"`
@@ -122,7 +125,7 @@ type dnsCache struct {
 func main() {
 	dataPath := flag.String("f", defaultDataPath, "path to JSON records file")
 	dataPathAlias := flag.String("data", "", "path to JSON records file, same as -f")
-	listenAddr := flag.String("listen", defaultListenAddr, "UDP address to listen on, for example 0.0.0.0:53")
+	listenAddr := flag.String("listen", defaultListenAddress(), "UDP address to listen on, for example 0.0.0.0:53")
 	upstreamOverride := flag.String("upstream", "", "optional upstream DNS server for misses, for example 8.8.8.8:53")
 	cacheEnabled := flag.Bool("cache", boolFromString(defaultCacheEnabled, true), "cache upstream DNS responses in memory")
 	flag.Parse()

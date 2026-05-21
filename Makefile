@@ -1,17 +1,21 @@
 BINARY := self-dns
 DATA := records.json
-PORT := 10535
+PORT := 53
 LISTEN := 0.0.0.0:$(PORT)
 CACHE := true
 CACHE_TTL := 300
-LDFLAGS := -X main.defaultDataPath=$(DATA) -X main.defaultCacheEnabled=$(CACHE) -X main.defaultCacheTTLSeconds=$(CACHE_TTL)
+LOG_FILE := $(BINARY).logs
+RUN_ARGS := -f $(DATA) -listen $(LISTEN) -cache=$(CACHE)
+LDFLAGS := -X main.defaultDataPath=$(DATA) -X main.defaultListenPort=$(PORT) -X main.defaultCacheEnabled=$(CACHE) -X main.defaultCacheTTLSeconds=$(CACHE_TTL)
 export GOCACHE := $(CURDIR)/.cache/go-build
 
-.PHONY: help run test build fmt clean query-a query-cname query-txt
+.PHONY: help run start logs test build fmt clean query-a query-cname query-txt
 
 help:
 	@echo "Targets:"
-	@echo "  make run        Run the DNS server on $(LISTEN) with $(DATA)"
+	@echo "  make run        Run the DNS server in foreground on $(LISTEN)"
+	@echo "  make start      Build and run in background; append logs to $(LOG_FILE)"
+	@echo "  make logs       Follow live logs (tail -f $(LOG_FILE))"
 	@echo "  make test       Run tests"
 	@echo "  make build      Build ./$(BINARY)"
 	@echo "  make fmt        Format Go files"
@@ -21,7 +25,13 @@ help:
 	@echo "  make query-txt  Query example.local TXT"
 
 run:
-	go run -ldflags "$(LDFLAGS)" . -f $(DATA) -listen $(LISTEN) -cache=$(CACHE)
+	go run -ldflags "$(LDFLAGS)" . $(RUN_ARGS)
+
+start: build
+	./$(BINARY) $(RUN_ARGS) 2>&1 | tee -a $(LOG_FILE)
+
+logs:
+	tail -f $(LOG_FILE)
 
 test:
 	go test ./...

@@ -29,11 +29,6 @@
       "value": "127.0.0.1"
     },
     {
-      "name": "chetananeja.com",
-      "type": "A",
-      "value": "143.110.253.21,172.0.14.1"
-    },
-    {
       "name": "example.local",
       "type": "TXT",
       "value": "hello from self-dns"
