@@ -1,0 +1,42 @@
+{
+  "ttl": 300,
+  "upstream": "8.8.8.8:53",
+  "records": [
+    {
+      "name": "example.local",
+      "type": "A",
+      "value": "127.0.0.1",
+      "ttl": 60
+    },
+    {
+      "name": "example.local",
+      "type": "AAAA",
+      "value": "::1"
+    },
+    {
+      "name": "www.example.local",
+      "type": "CNAME",
+      "value": "example.local"
+    },
+    {
+      "name": "example.local",
+      "type": "MX",
+      "value": "10 mail.example.local"
+    },
+    {
+      "name": "mail.example.local",
+      "type": "A",
+      "value": "127.0.0.1"
+    },
+    {
+      "name": "chetananeja.com",
+      "type": "A",
+      "value": "143.110.253.21,172.0.0.1"
+    },
+    {
+      "name": "example.local",
+      "type": "TXT",
+      "value": "hello from self-dns"
+    }
+  ]
+}

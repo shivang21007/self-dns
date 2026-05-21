@@ -1,0 +1,745 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"time"
+)
+
+const (
+	typeA     uint16 = 1
+	typeNS    uint16 = 2
+	typeCNAME uint16 = 5
+	typeMX    uint16 = 15
+	typeTXT   uint16 = 16
+	typeAAAA  uint16 = 28
+	typeANY   uint16 = 255
+
+	classIN uint16 = 1
+
+	rcodeSuccess        uint16 = 0
+	rcodeFormatError    uint16 = 1
+	rcodeServerFailure  uint16 = 2
+	rcodeNameError      uint16 = 3
+	rcodeNotImplemented uint16 = 4
+
+	maxPacketSize = 512
+
+	defaultListenAddr = "0.0.0.0:10535"
+)
+
+var defaultDataPath = "records.json"
+
+type configFile struct {
+	TTL      uint32       `json:"ttl"`
+	Upstream string       `json:"upstream"`
+	Records  []jsonRecord `json:"records"`
+}
+
+type jsonRecord struct {
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+	Value string `json:"value"`
+	TTL   uint32 `json:"ttl"`
+}
+
+type record struct {
+	Name  string
+	Type  uint16
+	Value string
+	TTL   uint32
+}
+
+type zone struct {
+	defaultTTL uint32
+	records    map[string][]record
+	upstream   string
+}
+
+type question struct {
+	Name  string
+	Type  uint16
+	Class uint16
+}
+
+type resourceRecord struct {
+	Name  string
+	Type  uint16
+	Class uint16
+	TTL   uint32
+	Data  []byte
+}
+
+type dnsMessage struct {
+	ID        uint16
+	Flags     uint16
+	Questions []question
+	Answers   []resourceRecord
+}
+
+type handleInfo struct {
+	Question     string
+	QuestionType uint16
+	Class        uint16
+	Resolver     string
+	Reason       string
+	RCode        uint16
+	Answers      int
+}
+
+func main() {
+	dataPath := flag.String("f", defaultDataPath, "path to JSON records file")
+	dataPathAlias := flag.String("data", "", "path to JSON records file, same as -f")
+	listenAddr := flag.String("listen", defaultListenAddr, "UDP address to listen on, for example 0.0.0.0:53")
+	upstreamOverride := flag.String("upstream", "", "optional upstream DNS server for misses, for example 8.8.8.8:53")
+	flag.Parse()
+
+	if *dataPathAlias != "" {
+		*dataPath = *dataPathAlias
+	}
+
+	z, err := loadZone(*dataPath)
+	if err != nil {
+		log.Fatalf("load zone: %v", err)
+	}
+	if *upstreamOverride != "" {
+		z.upstream = *upstreamOverride
+	}
+
+	log.Printf("using data file %s", *dataPath)
+	if err := serveUDP(*listenAddr, z); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func loadZone(path string) (*zone, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	var cfg configFile
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	if cfg.TTL == 0 {
+		cfg.TTL = 300
+	}
+
+	z := &zone{
+		defaultTTL: cfg.TTL,
+		records:    make(map[string][]record),
+		upstream:   cfg.Upstream,
+	}
+
+	for i, jr := range cfg.Records {
+		name, err := normalizeDomain(jr.Name)
+		if err != nil {
+			return nil, fmt.Errorf("record %d name: %w", i, err)
+		}
+		rt, err := recordTypeFromString(jr.Type)
+		if err != nil {
+			return nil, fmt.Errorf("record %d type: %w", i, err)
+		}
+		ttl := jr.TTL
+		if ttl == 0 {
+			ttl = z.defaultTTL
+		}
+		r := record{Name: name, Type: rt, Value: jr.Value, TTL: ttl}
+		if err := validateRecord(r); err != nil {
+			return nil, fmt.Errorf("record %d: %w", i, err)
+		}
+		z.records[name] = append(z.records[name], r)
+	}
+
+	return z, nil
+}
+
+func serveUDP(addr string, z *zone) error {
+	network := udpNetworkForAddr(addr)
+	udpAddr, err := net.ResolveUDPAddr(network, addr)
+	if err != nil {
+		return err
+	}
+	conn, err := net.ListenUDP(network, udpAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	log.Printf("dns server listening on udp %s", conn.LocalAddr())
+	if z.upstream != "" {
+		log.Printf("forwarding misses to %s", z.upstream)
+	}
+
+	buf := make([]byte, maxPacketSize)
+	for {
+		n, clientAddr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			log.Printf("read: %v", err)
+			continue
+		}
+
+		packet := append([]byte(nil), buf[:n]...)
+		go func() {
+			response, info, err := handlePacketWithInfo(packet, z)
+			if err != nil {
+				log.Printf("request client=%s q=%s type=%s resolver=%s error=%v", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Resolver, err)
+				return
+			}
+			if _, err := conn.WriteToUDP(response, clientAddr); err != nil {
+				log.Printf("response client=%s q=%s type=%s resolver=%s rcode=%s answers=%d write_error=%v", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Resolver, rcodeToString(info.RCode), info.Answers, err)
+				return
+			}
+			log.Printf("response client=%s q=%s type=%s class=%d resolver=%s rcode=%s answers=%d bytes=%d reason=%q", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Class, info.Resolver, rcodeToString(info.RCode), info.Answers, len(response), info.Reason)
+		}()
+	}
+}
+
+func udpNetworkForAddr(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "udp"
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "udp"
+	}
+	if ip.To4() != nil {
+		return "udp4"
+	}
+	return "udp6"
+}
+
+func handlePacket(packet []byte, z *zone) ([]byte, error) {
+	response, _, err := handlePacketWithInfo(packet, z)
+	return response, err
+}
+
+func handlePacketWithInfo(packet []byte, z *zone) ([]byte, handleInfo, error) {
+	info := handleInfo{
+		Question:     "<invalid>",
+		QuestionType: 0,
+		Class:        0,
+		Resolver:     "none",
+		Reason:       "invalid dns packet",
+		RCode:        rcodeFormatError,
+	}
+
+	req, err := parseDNSMessage(packet)
+	if err != nil {
+		response, buildErr := buildErrorResponse(packet, rcodeFormatError)
+		return response, info, buildErr
+	}
+	if len(req.Questions) != 1 {
+		info.Question = "<unsupported>"
+		info.Resolver = "none"
+		info.Reason = fmt.Sprintf("expected 1 question, got %d", len(req.Questions))
+		info.RCode = rcodeNotImplemented
+		response, err := buildResponse(req, nil, rcodeNotImplemented)
+		return response, info, err
+	}
+
+	q := req.Questions[0]
+	info.Question = q.Name
+	info.QuestionType = q.Type
+	info.Class = q.Class
+
+	if q.Class != classIN {
+		info.Resolver = "none"
+		info.Reason = fmt.Sprintf("unsupported class %d", q.Class)
+		info.RCode = rcodeNotImplemented
+		response, err := buildResponse(req, nil, rcodeNotImplemented)
+		return response, info, err
+	}
+
+	answers, foundName, err := z.lookup(q)
+	if err != nil {
+		info.Resolver = "local"
+		info.Reason = err.Error()
+		info.RCode = rcodeServerFailure
+		response, buildErr := buildResponse(req, nil, rcodeServerFailure)
+		return response, info, buildErr
+	}
+	if len(answers) > 0 {
+		info.Resolver = "local"
+		info.Reason = "matched zone record"
+		info.RCode = rcodeSuccess
+		info.Answers = len(answers)
+		response, err := buildResponse(req, answers, rcodeSuccess)
+		return response, info, err
+	}
+	if !foundName && z.upstream != "" {
+		response, err := forwardToUpstream(packet, z.upstream)
+		info.Resolver = "upstream"
+		info.Reason = "name not found locally; forwarded to upstream"
+		if err != nil {
+			info.RCode = rcodeServerFailure
+			info.Reason = "upstream forward failed: " + err.Error()
+			response, buildErr := buildResponse(req, nil, rcodeServerFailure)
+			return response, info, buildErr
+		}
+		info.RCode, info.Answers = responseRCodeAndAnswers(response)
+		return response, info, nil
+	}
+	if !foundName {
+		info.Resolver = "none"
+		info.Reason = "name not found locally and no upstream configured"
+		info.RCode = rcodeNameError
+		response, err := buildResponse(req, nil, rcodeNameError)
+		return response, info, err
+	}
+	info.Resolver = "local"
+	info.Reason = "name exists but requested record type was not found"
+	info.RCode = rcodeSuccess
+	response, err := buildResponse(req, nil, rcodeSuccess)
+	return response, info, err
+}
+
+func (z *zone) lookup(q question) ([]resourceRecord, bool, error) {
+	name := q.Name
+	records := z.records[name]
+	if len(records) == 0 {
+		return nil, false, nil
+	}
+
+	if q.Type == typeANY {
+		answers, err := z.recordsToRR(records)
+		return answers, true, err
+	}
+
+	exact := filterRecords(records, q.Type)
+	if len(exact) > 0 {
+		answers, err := z.recordsToRR(exact)
+		return answers, true, err
+	}
+
+	cnames := filterRecords(records, typeCNAME)
+	if q.Type != typeCNAME && len(cnames) > 0 {
+		return z.resolveCNAMEChain(cnames, q.Type)
+	}
+
+	return nil, true, nil
+}
+
+func (z *zone) resolveCNAMEChain(cnames []record, finalType uint16) ([]resourceRecord, bool, error) {
+	var answers []resourceRecord
+	seen := map[string]bool{}
+	currentCNAMEs := cnames
+
+	for i := 0; i < 8 && len(currentCNAMEs) > 0; i++ {
+		cnameRRs, err := z.recordsToRR(currentCNAMEs)
+		if err != nil {
+			return nil, true, err
+		}
+		answers = append(answers, cnameRRs...)
+
+		target, err := normalizeDomain(currentCNAMEs[0].Value)
+		if err != nil {
+			return nil, true, err
+		}
+		if seen[target] {
+			return nil, true, errors.New("cname loop")
+		}
+		seen[target] = true
+
+		targetRecords := z.records[target]
+		if len(targetRecords) == 0 {
+			return answers, true, nil
+		}
+		finalRecords := filterRecords(targetRecords, finalType)
+		if len(finalRecords) > 0 {
+			finalRRs, err := z.recordsToRR(finalRecords)
+			if err != nil {
+				return nil, true, err
+			}
+			return append(answers, finalRRs...), true, nil
+		}
+		currentCNAMEs = filterRecords(targetRecords, typeCNAME)
+	}
+
+	return answers, true, nil
+}
+
+func (z *zone) recordsToRR(records []record) ([]resourceRecord, error) {
+	var answers []resourceRecord
+	for _, r := range records {
+		data, err := encodeRecordData(r)
+		if err != nil {
+			return nil, err
+		}
+		answers = append(answers, resourceRecord{
+			Name:  r.Name,
+			Type:  r.Type,
+			Class: classIN,
+			TTL:   r.TTL,
+			Data:  data,
+		})
+	}
+	return answers, nil
+}
+
+func filterRecords(records []record, rt uint16) []record {
+	var filtered []record
+	for _, r := range records {
+		if r.Type == rt {
+			filtered = append(filtered, r)
+		}
+	}
+	return filtered
+}
+
+func parseDNSMessage(packet []byte) (dnsMessage, error) {
+	if len(packet) < 12 {
+		return dnsMessage{}, errors.New("short dns packet")
+	}
+
+	msg := dnsMessage{
+		ID:    binary.BigEndian.Uint16(packet[0:2]),
+		Flags: binary.BigEndian.Uint16(packet[2:4]),
+	}
+
+	qdCount := int(binary.BigEndian.Uint16(packet[4:6]))
+	offset := 12
+	for i := 0; i < qdCount; i++ {
+		name, next, err := parseName(packet, offset)
+		if err != nil {
+			return dnsMessage{}, err
+		}
+		if next+4 > len(packet) {
+			return dnsMessage{}, errors.New("short question")
+		}
+		msg.Questions = append(msg.Questions, question{
+			Name:  name,
+			Type:  binary.BigEndian.Uint16(packet[next : next+2]),
+			Class: binary.BigEndian.Uint16(packet[next+2 : next+4]),
+		})
+		offset = next + 4
+	}
+
+	return msg, nil
+}
+
+func buildResponse(req dnsMessage, answers []resourceRecord, rcode uint16) ([]byte, error) {
+	var buf bytes.Buffer
+
+	flags := uint16(0x8000) | uint16(0x0400) | (req.Flags & 0x0100) | (rcode & 0x000f)
+	writeUint16(&buf, req.ID)
+	writeUint16(&buf, flags)
+	writeUint16(&buf, uint16(len(req.Questions)))
+	writeUint16(&buf, uint16(len(answers)))
+	writeUint16(&buf, 0)
+	writeUint16(&buf, 0)
+
+	for _, q := range req.Questions {
+		if err := writeName(&buf, q.Name); err != nil {
+			return nil, err
+		}
+		writeUint16(&buf, q.Type)
+		writeUint16(&buf, q.Class)
+	}
+
+	for _, answer := range answers {
+		if err := writeName(&buf, answer.Name); err != nil {
+			return nil, err
+		}
+		writeUint16(&buf, answer.Type)
+		writeUint16(&buf, answer.Class)
+		writeUint32(&buf, answer.TTL)
+		writeUint16(&buf, uint16(len(answer.Data)))
+		buf.Write(answer.Data)
+	}
+
+	return buf.Bytes(), nil
+}
+
+func buildErrorResponse(packet []byte, rcode uint16) ([]byte, error) {
+	if len(packet) < 2 {
+		return nil, errors.New("cannot build error response without query id")
+	}
+	msg := dnsMessage{ID: binary.BigEndian.Uint16(packet[0:2])}
+	return buildResponse(msg, nil, rcode)
+}
+
+func forwardToUpstream(packet []byte, upstream string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "udp", upstream)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	if _, err := conn.Write(packet); err != nil {
+		return nil, err
+	}
+
+	buf := make([]byte, maxPacketSize)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), buf[:n]...), nil
+}
+
+func validateRecord(r record) error {
+	switch r.Type {
+	case typeA:
+		addr, err := netip.ParseAddr(r.Value)
+		if err != nil || !addr.Is4() {
+			return fmt.Errorf("A value must be an IPv4 address")
+		}
+	case typeAAAA:
+		addr, err := netip.ParseAddr(r.Value)
+		if err != nil || !addr.Is6() {
+			return fmt.Errorf("AAAA value must be an IPv6 address")
+		}
+	case typeCNAME, typeNS:
+		if _, err := normalizeDomain(r.Value); err != nil {
+			return fmt.Errorf("%s value must be a domain: %w", recordTypeToString(r.Type), err)
+		}
+	case typeMX:
+		if _, _, err := parseMXValue(r.Value); err != nil {
+			return err
+		}
+	case typeTXT:
+		if len(r.Value) > 255 {
+			return fmt.Errorf("TXT value must be 255 bytes or fewer")
+		}
+	default:
+		return fmt.Errorf("unsupported record type %d", r.Type)
+	}
+	return nil
+}
+
+func encodeRecordData(r record) ([]byte, error) {
+	switch r.Type {
+	case typeA:
+		addr, _ := netip.ParseAddr(r.Value)
+		return addr.AsSlice(), nil
+	case typeAAAA:
+		addr, _ := netip.ParseAddr(r.Value)
+		return addr.AsSlice(), nil
+	case typeCNAME, typeNS:
+		var buf bytes.Buffer
+		err := writeName(&buf, r.Value)
+		return buf.Bytes(), err
+	case typeMX:
+		preference, exchange, err := parseMXValue(r.Value)
+		if err != nil {
+			return nil, err
+		}
+		var buf bytes.Buffer
+		writeUint16(&buf, preference)
+		if err := writeName(&buf, exchange); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	case typeTXT:
+		if len(r.Value) > 255 {
+			return nil, fmt.Errorf("TXT value must be 255 bytes or fewer")
+		}
+		return append([]byte{byte(len(r.Value))}, []byte(r.Value)...), nil
+	default:
+		return nil, fmt.Errorf("unsupported record type %d", r.Type)
+	}
+}
+
+func parseMXValue(value string) (uint16, string, error) {
+	var preference uint16
+	var exchange string
+	if _, err := fmt.Sscanf(value, "%d %s", &preference, &exchange); err != nil {
+		return 0, "", fmt.Errorf("MX value must look like \"10 mail.example.com\"")
+	}
+	if _, err := normalizeDomain(exchange); err != nil {
+		return 0, "", fmt.Errorf("MX exchange must be a domain: %w", err)
+	}
+	return preference, exchange, nil
+}
+
+func recordTypeFromString(value string) (uint16, error) {
+	switch strings.ToUpper(strings.TrimSpace(value)) {
+	case "A":
+		return typeA, nil
+	case "AAAA":
+		return typeAAAA, nil
+	case "CNAME":
+		return typeCNAME, nil
+	case "MX":
+		return typeMX, nil
+	case "NS":
+		return typeNS, nil
+	case "TXT":
+		return typeTXT, nil
+	default:
+		return 0, fmt.Errorf("unsupported type %q", value)
+	}
+}
+
+func recordTypeToString(rt uint16) string {
+	switch rt {
+	case typeA:
+		return "A"
+	case typeAAAA:
+		return "AAAA"
+	case typeCNAME:
+		return "CNAME"
+	case typeMX:
+		return "MX"
+	case typeNS:
+		return "NS"
+	case typeTXT:
+		return "TXT"
+	case typeANY:
+		return "ANY"
+	default:
+		return fmt.Sprintf("TYPE%d", rt)
+	}
+}
+
+func rcodeToString(rcode uint16) string {
+	switch rcode {
+	case rcodeSuccess:
+		return "NOERROR"
+	case rcodeFormatError:
+		return "FORMERR"
+	case rcodeServerFailure:
+		return "SERVFAIL"
+	case rcodeNameError:
+		return "NXDOMAIN"
+	case rcodeNotImplemented:
+		return "NOTIMP"
+	default:
+		return fmt.Sprintf("RCODE%d", rcode)
+	}
+}
+
+func responseRCodeAndAnswers(packet []byte) (uint16, int) {
+	if len(packet) < 12 {
+		return rcodeServerFailure, 0
+	}
+	flags := binary.BigEndian.Uint16(packet[2:4])
+	answers := int(binary.BigEndian.Uint16(packet[6:8]))
+	return flags & 0x000f, answers
+}
+
+func normalizeDomain(value string) (string, error) {
+	value = strings.TrimSpace(strings.ToLower(value))
+	value = strings.TrimSuffix(value, ".")
+	if value == "" {
+		return "", errors.New("domain cannot be empty")
+	}
+	labels := strings.Split(value, ".")
+	for _, label := range labels {
+		if label == "" {
+			return "", errors.New("domain cannot contain empty labels")
+		}
+		if len(label) > 63 {
+			return "", errors.New("domain label cannot exceed 63 bytes")
+		}
+	}
+	return value + ".", nil
+}
+
+func parseName(packet []byte, offset int) (string, int, error) {
+	var labels []string
+	originalOffset := offset
+	jumped := false
+	seenPointers := 0
+
+	for {
+		if offset >= len(packet) {
+			return "", 0, errors.New("name exceeds packet length")
+		}
+
+		length := int(packet[offset])
+		if length&0xc0 == 0xc0 {
+			if offset+1 >= len(packet) {
+				return "", 0, errors.New("short compression pointer")
+			}
+			pointer := int(binary.BigEndian.Uint16(packet[offset:offset+2]) & 0x3fff)
+			if pointer >= len(packet) {
+				return "", 0, errors.New("compression pointer outside packet")
+			}
+			if !jumped {
+				originalOffset = offset + 2
+				jumped = true
+			}
+			offset = pointer
+			seenPointers++
+			if seenPointers > 16 {
+				return "", 0, errors.New("too many compression pointers")
+			}
+			continue
+		}
+
+		if length&0xc0 != 0 {
+			return "", 0, errors.New("invalid label length")
+		}
+		offset++
+		if length == 0 {
+			break
+		}
+		if offset+length > len(packet) {
+			return "", 0, errors.New("label exceeds packet length")
+		}
+		labels = append(labels, strings.ToLower(string(packet[offset:offset+length])))
+		offset += length
+	}
+
+	next := offset
+	if jumped {
+		next = originalOffset
+	}
+	if len(labels) == 0 {
+		return ".", next, nil
+	}
+	return strings.Join(labels, ".") + ".", next, nil
+}
+
+func writeName(buf *bytes.Buffer, name string) error {
+	name, err := normalizeDomain(name)
+	if err != nil {
+		return err
+	}
+	name = strings.TrimSuffix(name, ".")
+	for _, label := range strings.Split(name, ".") {
+		if len(label) > 63 {
+			return errors.New("domain label cannot exceed 63 bytes")
+		}
+		if err := buf.WriteByte(byte(len(label))); err != nil {
+			return err
+		}
+		if _, err := buf.WriteString(label); err != nil {
+			return err
+		}
+	}
+	return buf.WriteByte(0)
+}
+
+func writeUint16(buf *bytes.Buffer, value uint16) {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], value)
+	buf.Write(b[:])
+}
+
+func writeUint32(buf *bytes.Buffer, value uint32) {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], value)
+	buf.Write(b[:])
+}
