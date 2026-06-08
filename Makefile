@@ -1,3 +1,4 @@
+BIN_DIR:=./bin
 BINARY := self-dns
 DATA := records.json
 PORT := 53
@@ -28,7 +29,7 @@ run:
 	go run -ldflags "$(LDFLAGS)" . $(RUN_ARGS)
 
 start: build
-	./$(BINARY) $(RUN_ARGS) 2>&1 | tee -a $(LOG_FILE)
+	./$(BIN_DIR)/$(BINARY) $(RUN_ARGS) 2>&1 | tee -a $(LOG_FILE)
 
 logs:
 	tail -f $(LOG_FILE)
@@ -37,13 +38,14 @@ test:
 	go test ./...
 
 build:
-	go build -ldflags "$(LDFLAGS)" -o $(BINARY) .
+	mkdir -p $(BIN_DIR)
+	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) .
 
 fmt:
 	gofmt -w *.go
 
 clean:
-	rm -rf $(BINARY) .cache
+	rm -rf $(BIN_DIR)/$(BINARY) .cache
 
 query-a:
 	dig @127.0.0.1 -p $(PORT) example.local A +short

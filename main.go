@@ -247,16 +247,16 @@ func serveUDP(addr string, z *zone) error {
 		go func() {
 			response, info, err := handlePacketWithInfo(packet, z)
 			if err != nil {
-				log.Printf("request client=%s q=%s type=%s resolver=%s error=%v", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Resolver, err)
+				log.Printf("request client=%s query=%s type=%s resolver=%s error=%v", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Resolver, err)
 				return
 			}
 			if _, err := conn.WriteToUDP(response, clientAddr); err != nil {
-				log.Printf("response client=%s q=%s type=%s resolver=%s rcode=%s answers=%d write_error=%v", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Resolver, rcodeToString(info.RCode), info.Answers, err)
+				log.Printf("response client=%s query=%s type=%s resolver=%s rcode=%s answers=%d write_error=%v", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Resolver, rcodeToString(info.RCode), info.Answers, err)
 				return
 			}
-			log.Printf("response client=%s q=%s type=%s class=%d resolver=%s rcode=%s anscount=%d ans=%q bytes=%d reason=%q", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Class, info.Resolver, rcodeToString(info.RCode), info.Answers, info.AnswerText, len(response), info.Reason)
+			log.Printf("response client=%s query=%s type=%s class=%d resolver=%s rcode=%s anscount=%d ans=%q bytes=%d reason=%q", clientAddr, info.Question, recordTypeToString(info.QuestionType), info.Class, info.Resolver, rcodeToString(info.RCode), info.Answers, info.AnswerText, len(response), info.Reason)
 			if info.CacheEvent != "" {
-				log.Printf("cache q=%s type=%s %s", info.Question, recordTypeToString(info.QuestionType), info.CacheEvent)
+				log.Printf("cache query=%s type=%s %s", info.Question, recordTypeToString(info.QuestionType), info.CacheEvent)
 			}
 		}()
 	}

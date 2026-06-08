@@ -3,4 +3,6 @@ self-dns
 plans.md
 *.logs
 *.log
-records.json
+*.json
+tmp/
+bin/
