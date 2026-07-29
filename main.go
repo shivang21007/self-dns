@@ -8,10 +8,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -128,7 +130,24 @@ func main() {
 	listenAddr := flag.String("listen", defaultListenAddress(), "UDP address to listen on, for example 0.0.0.0:53")
 	upstreamOverride := flag.String("upstream", "", "optional upstream DNS server for misses, for example 8.8.8.8:53")
 	cacheEnabled := flag.Bool("cache", boolFromString(defaultCacheEnabled, true), "cache upstream DNS responses in memory")
+	logPathOverride := flag.String("log", "", "path to the log file, defaults to <binary>.logs in the working directory")
 	flag.Parse()
+
+	// mirror every log line to the log file, <binary>.logs unless -log overrides it
+	logPath := *logPathOverride
+	if logPath == "" {
+		logPath = filepath.Base(os.Args[0]) + ".logs"
+	}
+	if dir := filepath.Dir(logPath); dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Fatalf("create log directory %s: %v", dir, err)
+		}
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		log.Fatalf("open log file %s: %v", logPath, err)
+	}
+	log.SetOutput(io.MultiWriter(os.Stderr, logFile))
 
 	if *dataPathAlias != "" {
 		*dataPath = *dataPathAlias

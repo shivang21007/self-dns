@@ -15,7 +15,7 @@ export GOCACHE := $(CURDIR)/.cache/go-build
 help:
 	@echo "Targets:"
 	@echo "  make run        Run the DNS server in foreground on $(LISTEN)"
-	@echo "  make start      Build and run in background; append logs to $(LOG_FILE)"
+	@echo "  make start      Build and run on $(LISTEN); the binary appends to $(LOG_FILE)"
 	@echo "  make logs       Follow live logs (tail -f $(LOG_FILE))"
 	@echo "  make test       Run tests"
 	@echo "  make build      Build ./$(BINARY)"
@@ -29,7 +29,7 @@ run:
 	go run -ldflags "$(LDFLAGS)" . $(RUN_ARGS)
 
 start: build
-	./$(BIN_DIR)/$(BINARY) $(RUN_ARGS) 2>&1 | tee -a $(LOG_FILE)
+	./$(BIN_DIR)/$(BINARY) $(RUN_ARGS)
 
 logs:
 	tail -f $(LOG_FILE)
