@@ -116,7 +116,7 @@ func TestResponseAnswerValuesMultipleA(t *testing.T) {
 	response, err := buildResponse(req, []resourceRecord{
 		{Name: "multi.example.", Type: typeA, Class: classIN, TTL: 60, Data: net.ParseIP("143.110.253.21").To4()},
 		{Name: "multi.example.", Type: typeA, Class: classIN, TTL: 60, Data: net.ParseIP("172.0.0.1").To4()},
-	}, rcodeSuccess)
+	}, rcodeSuccess, false)
 	if err != nil {
 		t.Fatalf("buildResponse() error = %v", err)
 	}

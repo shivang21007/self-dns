@@ -311,9 +311,12 @@ func handlePacketWithInfo(packet []byte, z *zone) ([]byte, handleInfo, error) {
 		RCode:        rcodeFormatError,
 	}
 
+	// forwarding to an upstream is what makes recursion available to the client
+	recursionAvailable := z.upstream != ""
+
 	req, err := parseDNSMessage(packet)
 	if err != nil {
-		response, buildErr := buildErrorResponse(packet, rcodeFormatError)
+		response, buildErr := buildErrorResponse(packet, rcodeFormatError, recursionAvailable)
 		return response, info, buildErr
 	}
 	if len(req.Questions) != 1 {
@@ -321,7 +324,7 @@ func handlePacketWithInfo(packet []byte, z *zone) ([]byte, handleInfo, error) {
 		info.Resolver = "none"
 		info.Reason = fmt.Sprintf("expected 1 question, got %d", len(req.Questions))
 		info.RCode = rcodeNotImplemented
-		response, err := buildResponse(req, nil, rcodeNotImplemented)
+		response, err := buildResponse(req, nil, rcodeNotImplemented, recursionAvailable)
 		return response, info, err
 	}
 
@@ -334,25 +337,44 @@ func handlePacketWithInfo(packet []byte, z *zone) ([]byte, handleInfo, error) {
 		info.Resolver = "none"
 		info.Reason = fmt.Sprintf("unsupported class %d", q.Class)
 		info.RCode = rcodeNotImplemented
-		response, err := buildResponse(req, nil, rcodeNotImplemented)
+		response, err := buildResponse(req, nil, rcodeNotImplemented, recursionAvailable)
 		return response, info, err
 	}
 
-	answers, foundName, err := z.lookup(q)
+	answers, foundName, pendingCNAME, err := z.lookupWithPending(q)
 	if err != nil {
 		info.Resolver = "local"
 		info.Reason = err.Error()
 		info.RCode = rcodeServerFailure
-		response, buildErr := buildResponse(req, nil, rcodeServerFailure)
+		response, buildErr := buildResponse(req, nil, rcodeServerFailure, recursionAvailable)
 		return response, info, buildErr
 	}
 	if len(answers) > 0 {
 		info.Resolver = "local"
 		info.Reason = "matched zone record"
+		if pendingCNAME != "" && z.upstream != "" {
+			// a local CNAME pointed outside the zone; finish the chain upstream so
+			// the client gets an address instead of a dangling CNAME
+			chased, chaseErr := z.resolveCNAMETarget(pendingCNAME, q.Type, req.ID)
+			info.CacheEvent = chased.cacheEvent
+			switch {
+			case chaseErr != nil:
+				info.Resolver = "local+upstream"
+				info.Reason = "matched zone record; cname target chase failed: " + chaseErr.Error()
+			case chased.fromCache:
+				answers = append(answers, chased.answers...)
+				info.Resolver = "local+cache"
+				info.Reason = fmt.Sprintf("matched zone record; cname target %s served from cache", pendingCNAME)
+			default:
+				answers = append(answers, chased.answers...)
+				info.Resolver = "local+upstream"
+				info.Reason = fmt.Sprintf("matched zone record; chased cname target %s upstream", pendingCNAME)
+			}
+		}
 		info.RCode = rcodeSuccess
 		info.Answers = len(answers)
 		info.AnswerText = strings.Join(resourceRecordValues(answers), ",")
-		response, err := buildResponse(req, answers, rcodeSuccess)
+		response, err := buildResponse(req, answers, rcodeSuccess, recursionAvailable)
 		return response, info, err
 	}
 	if !foundName && z.upstream != "" {
@@ -377,7 +399,7 @@ func handlePacketWithInfo(packet []byte, z *zone) ([]byte, handleInfo, error) {
 		if err != nil {
 			info.RCode = rcodeServerFailure
 			info.Reason = "upstream forward failed: " + err.Error()
-			response, buildErr := buildResponse(req, nil, rcodeServerFailure)
+			response, buildErr := buildResponse(req, nil, rcodeServerFailure, recursionAvailable)
 			return response, info, buildErr
 		}
 		info.RCode, info.Answers = responseRCodeAndAnswers(response)
@@ -396,32 +418,40 @@ func handlePacketWithInfo(packet []byte, z *zone) ([]byte, handleInfo, error) {
 		info.Resolver = "none"
 		info.Reason = "name not found locally and no upstream configured"
 		info.RCode = rcodeNameError
-		response, err := buildResponse(req, nil, rcodeNameError)
+		response, err := buildResponse(req, nil, rcodeNameError, recursionAvailable)
 		return response, info, err
 	}
 	info.Resolver = "local"
 	info.Reason = "name exists but requested record type was not found"
 	info.RCode = rcodeSuccess
-	response, err := buildResponse(req, nil, rcodeSuccess)
+	response, err := buildResponse(req, nil, rcodeSuccess, recursionAvailable)
 	return response, info, err
 }
 
 func (z *zone) lookup(q question) ([]resourceRecord, bool, error) {
+	answers, found, _, err := z.lookupWithPending(q)
+	return answers, found, err
+}
+
+// lookupWithPending resolves q against the zone. When a CNAME chain runs off the
+// end of the zone, it also returns the target that still needs resolving so the
+// caller can chase it through upstream.
+func (z *zone) lookupWithPending(q question) ([]resourceRecord, bool, string, error) {
 	name := q.Name
 	records := z.records[name]
 	if len(records) == 0 {
-		return nil, false, nil
+		return nil, false, "", nil
 	}
 
 	if q.Type == typeANY {
 		answers, err := z.recordsToRR(records)
-		return answers, true, err
+		return answers, true, "", err
 	}
 
 	exact := filterRecords(records, q.Type)
 	if len(exact) > 0 {
 		answers, err := z.recordsToRR(exact)
-		return answers, true, err
+		return answers, true, "", err
 	}
 
 	cnames := filterRecords(records, typeCNAME)
@@ -429,10 +459,10 @@ func (z *zone) lookup(q question) ([]resourceRecord, bool, error) {
 		return z.resolveCNAMEChain(cnames, q.Type)
 	}
 
-	return nil, true, nil
+	return nil, true, "", nil
 }
 
-func (z *zone) resolveCNAMEChain(cnames []record, finalType uint16) ([]resourceRecord, bool, error) {
+func (z *zone) resolveCNAMEChain(cnames []record, finalType uint16) ([]resourceRecord, bool, string, error) {
 	var answers []resourceRecord
 	seen := map[string]bool{}
 	currentCNAMEs := cnames
@@ -440,35 +470,36 @@ func (z *zone) resolveCNAMEChain(cnames []record, finalType uint16) ([]resourceR
 	for i := 0; i < 8 && len(currentCNAMEs) > 0; i++ {
 		cnameRRs, err := z.recordsToRR(currentCNAMEs)
 		if err != nil {
-			return nil, true, err
+			return nil, true, "", err
 		}
 		answers = append(answers, cnameRRs...)
 
 		target, err := normalizeDomain(currentCNAMEs[0].Value)
 		if err != nil {
-			return nil, true, err
+			return nil, true, "", err
 		}
 		if seen[target] {
-			return nil, true, errors.New("cname loop")
+			return nil, true, "", errors.New("cname loop")
 		}
 		seen[target] = true
 
 		targetRecords := z.records[target]
 		if len(targetRecords) == 0 {
-			return answers, true, nil
+			// the chain left the zone; the caller resolves target upstream
+			return answers, true, target, nil
 		}
 		finalRecords := filterRecords(targetRecords, finalType)
 		if len(finalRecords) > 0 {
 			finalRRs, err := z.recordsToRR(finalRecords)
 			if err != nil {
-				return nil, true, err
+				return nil, true, "", err
 			}
-			return append(answers, finalRRs...), true, nil
+			return append(answers, finalRRs...), true, "", nil
 		}
 		currentCNAMEs = filterRecords(targetRecords, typeCNAME)
 	}
 
-	return answers, true, nil
+	return answers, true, "", nil
 }
 
 func (z *zone) recordsToRR(records []record) ([]resourceRecord, error) {
@@ -530,10 +561,13 @@ func parseDNSMessage(packet []byte) (dnsMessage, error) {
 	return msg, nil
 }
 
-func buildResponse(req dnsMessage, answers []resourceRecord, rcode uint16) ([]byte, error) {
+func buildResponse(req dnsMessage, answers []resourceRecord, rcode uint16, recursionAvailable bool) ([]byte, error) {
 	var buf bytes.Buffer
 
 	flags := uint16(0x8000) | uint16(0x0400) | (req.Flags & 0x0100) | (rcode & 0x000f)
+	if recursionAvailable {
+		flags |= 0x0080
+	}
 	writeUint16(&buf, req.ID)
 	writeUint16(&buf, flags)
 	writeUint16(&buf, uint16(len(req.Questions)))
@@ -563,12 +597,180 @@ func buildResponse(req dnsMessage, answers []resourceRecord, rcode uint16) ([]by
 	return buf.Bytes(), nil
 }
 
-func buildErrorResponse(packet []byte, rcode uint16) ([]byte, error) {
+func buildErrorResponse(packet []byte, rcode uint16, recursionAvailable bool) ([]byte, error) {
 	if len(packet) < 2 {
 		return nil, errors.New("cannot build error response without query id")
 	}
 	msg := dnsMessage{ID: binary.BigEndian.Uint16(packet[0:2])}
-	return buildResponse(msg, nil, rcode)
+	return buildResponse(msg, nil, rcode, recursionAvailable)
+}
+
+type chaseResult struct {
+	answers    []resourceRecord
+	cacheEvent string
+	fromCache  bool
+}
+
+// resolveCNAMETarget resolves a CNAME target that lives outside the zone. One
+// upstream query is enough: the upstream is recursive and returns the whole
+// remaining chain, so this does not recurse itself. The upstream response is
+// cached under the target question, so repeat queries cost no round trip and
+// the entry is shared with any client that asks for the target directly.
+func (z *zone) resolveCNAMETarget(name string, qtype uint16, id uint16) (chaseResult, error) {
+	cacheKey := cacheKeyForQuestion(question{Name: name, Type: qtype, Class: classIN})
+	result := chaseResult{}
+
+	if z.useCache && z.cache != nil {
+		if cached, ok, expired := z.cache.get(cacheKey, id); ok {
+			// an unparseable entry falls through to a fresh upstream query
+			if answers, err := parseAnswerRecords(cached.packet); err == nil {
+				result.answers = answers
+				result.fromCache = true
+				result.cacheEvent = fmt.Sprintf("cname hit name=%s expires=%s", name, cached.expiresAt.Format(time.RFC3339))
+				return result, nil
+			}
+		} else if expired {
+			result.cacheEvent = fmt.Sprintf("cname expired name=%s; evicted before upstream lookup", name)
+		}
+	}
+
+	query, err := buildQuery(id, name, qtype)
+	if err != nil {
+		return result, err
+	}
+	response, err := forwardToUpstream(query, z.upstream)
+	if err != nil {
+		return result, err
+	}
+	rcode, answerCount := responseRCodeAndAnswers(response)
+	if rcode != rcodeSuccess {
+		return result, fmt.Errorf("upstream rcode %s", rcodeToString(rcode))
+	}
+	answers, err := parseAnswerRecords(response)
+	if err != nil {
+		return result, err
+	}
+	result.answers = answers
+
+	if z.useCache && z.cache != nil && answerCount > 0 {
+		expiresAt := time.Now().Add(z.cacheTTL)
+		z.cache.set(cacheKey, response, expiresAt, rcode, answerCount, strings.Join(responseAnswerValues(response), ","))
+		if result.cacheEvent != "" {
+			result.cacheEvent += "; "
+		}
+		result.cacheEvent += fmt.Sprintf("cname store name=%s ttl=%s expires=%s", name, z.cacheTTL, expiresAt.Format(time.RFC3339))
+	}
+	return result, nil
+}
+
+func buildQuery(id uint16, name string, qtype uint16) ([]byte, error) {
+	var buf bytes.Buffer
+	writeUint16(&buf, id)
+	writeUint16(&buf, 0x0100) // standard query, recursion desired
+	writeUint16(&buf, 1)
+	writeUint16(&buf, 0)
+	writeUint16(&buf, 0)
+	writeUint16(&buf, 0)
+	if err := writeName(&buf, name); err != nil {
+		return nil, err
+	}
+	writeUint16(&buf, qtype)
+	writeUint16(&buf, classIN)
+	return buf.Bytes(), nil
+}
+
+// parseAnswerRecords extracts the answer section so it can be spliced into a
+// response we build ourselves.
+func parseAnswerRecords(packet []byte) ([]resourceRecord, error) {
+	if len(packet) < 12 {
+		return nil, errors.New("short dns packet")
+	}
+
+	qdCount := int(binary.BigEndian.Uint16(packet[4:6]))
+	anCount := int(binary.BigEndian.Uint16(packet[6:8]))
+	offset := 12
+	for i := 0; i < qdCount; i++ {
+		_, next, err := parseName(packet, offset)
+		if err != nil {
+			return nil, err
+		}
+		if next+4 > len(packet) {
+			return nil, errors.New("short question")
+		}
+		offset = next + 4
+	}
+
+	var answers []resourceRecord
+	for i := 0; i < anCount; i++ {
+		name, next, err := parseName(packet, offset)
+		if err != nil {
+			return nil, err
+		}
+		if next+10 > len(packet) {
+			return nil, errors.New("short answer header")
+		}
+		rt := binary.BigEndian.Uint16(packet[next : next+2])
+		rdLen := int(binary.BigEndian.Uint16(packet[next+8 : next+10]))
+		rdataOffset := next + 10
+		if rdataOffset+rdLen > len(packet) {
+			return nil, errors.New("short answer data")
+		}
+
+		data, ok, err := rdataForNewPacket(packet, rt, rdataOffset, rdLen)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			answers = append(answers, resourceRecord{
+				Name:  name,
+				Type:  rt,
+				Class: binary.BigEndian.Uint16(packet[next+2 : next+4]),
+				TTL:   binary.BigEndian.Uint32(packet[next+4 : next+8]),
+				Data:  data,
+			})
+		}
+		offset = rdataOffset + rdLen
+	}
+	return answers, nil
+}
+
+// rdataForNewPacket rewrites RDATA so it is valid in a different packet. Names
+// inside RDATA may be compression pointers, which only resolve against the
+// packet they arrived in, so they are decompressed and written out in full.
+// Types whose RDATA may embed a name that we cannot rewrite are dropped rather
+// than copied, since copying would emit a pointer into the wrong packet.
+func rdataForNewPacket(packet []byte, rt uint16, offset, length int) ([]byte, bool, error) {
+	switch rt {
+	case typeA, typeAAAA, typeTXT:
+		// no embedded names, safe to copy verbatim
+		return append([]byte(nil), packet[offset:offset+length]...), true, nil
+	case typeCNAME, typeNS:
+		name, _, err := parseName(packet, offset)
+		if err != nil {
+			return nil, false, err
+		}
+		var buf bytes.Buffer
+		if err := writeName(&buf, name); err != nil {
+			return nil, false, err
+		}
+		return buf.Bytes(), true, nil
+	case typeMX:
+		if length < 3 {
+			return nil, false, errors.New("short mx record")
+		}
+		name, _, err := parseName(packet, offset+2)
+		if err != nil {
+			return nil, false, err
+		}
+		var buf bytes.Buffer
+		writeUint16(&buf, binary.BigEndian.Uint16(packet[offset:offset+2]))
+		if err := writeName(&buf, name); err != nil {
+			return nil, false, err
+		}
+		return buf.Bytes(), true, nil
+	default:
+		return nil, false, nil
+	}
 }
 
 func forwardToUpstream(packet []byte, upstream string) ([]byte, error) {
